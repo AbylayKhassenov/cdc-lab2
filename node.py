@@ -17,6 +17,8 @@ log = []
 seen = {}
 waiting = []
 seen_ids = set()
+store = {}
+used = {}
 outbox = {peer: queue.Queue() for peer in PEERS}
 
 
@@ -31,7 +33,7 @@ def say(text):
         show(msg)
         seen_ids.add(msg["id"])
         for q in outbox.values():
-            q.put(msg)
+            q.put(("/msg", msg))
 
 
 def show(msg):
@@ -66,12 +68,32 @@ def receive(msg):
         deliver_waiting()
 
 
+def covers(x, y):
+    return all(x.get(node, 0) >= count for node, count in y.items())
+
+
+def merge(key, new):
+    versions = store.get(key, [])
+    if any(covers(old["vc"], new["vc"]) for old in versions):
+        return
+    store[key] = [old for old in versions if not covers(new["vc"], old["vc"])] + [new]
+
+
+def put(key, value, context):
+    with lock:
+        used[key] = max(used.get(key, 0), context.get(NODE_ID, 0)) + 1
+        version = {"value": value, "vc": {**context, NODE_ID: used[key]}}
+        merge(key, version)
+        for q in outbox.values():
+            q.put(("/replicate", {"key": key, "version": version}))
+
+
 def sender(peer):
     while True:
-        msg = outbox[peer].get()
+        path, body = outbox[peer].get()
         while True:
             try:
-                req = urllib.request.Request(f"http://{peer}/msg", json.dumps(msg).encode())
+                req = urllib.request.Request(f"http://{peer}{path}", json.dumps(body).encode())
                 urllib.request.urlopen(req, timeout=1).close()
                 break
             except OSError:
@@ -96,7 +118,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/log":
             with lock:
                 return self.reply(200, {"messages": log})
-        self.reply(404, {"error": "not implemented"})
+        if self.path.startswith("/kv/"):
+            with lock:
+                return self.reply(200, {"versions": store.get(self.path[4:], [])})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/say":
@@ -105,10 +130,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/msg":
             receive(self.body())
             return self.reply(200, {"ok": True})
+        if self.path == "/replicate":
+            data = self.body()
+            with lock:
+                merge(data["key"], data["version"])
+            return self.reply(200, {"ok": True})
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})
+        if self.path.startswith("/kv/"):
+            data = self.body()
+            put(self.path[4:], data["value"], data.get("context") or {})
+            return self.reply(200, {"ok": True})
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
