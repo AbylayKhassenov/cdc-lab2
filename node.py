@@ -1,4 +1,3 @@
-"""One node of the chat. Part 1: Lamport clock."""
 import json
 import os
 import queue
@@ -8,45 +7,66 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = os.environ["PEERS"].split(",")
 
-lock = threading.Lock()                          # protects clock, log and seen_ids
-clock = 0                                        # Lamport clock
-vc = {}                                          # vector clock, e.g. {"node-a": 2}
-log = []                                         # messages in the order this node got them
-seen_ids = set()                                 # to ignore duplicates
-outbox = {peer: queue.Queue() for peer in PEERS} # messages still to be sent, one queue per peer
+lock = threading.Lock()
+clock = 0
+vc = {}
+log = []
+seen = {}
+waiting = []
+seen_ids = set()
+outbox = {peer: queue.Queue() for peer in PEERS}
 
 
 def say(text):
     global clock
     with lock:
-        clock += 1                               # sending is one event
-        msg = {"id": str(uuid.uuid4()), "text": text, "from": NODE_ID, "lamport": clock}
-        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1     # sending: add 1 to my own counter
-        msg["vc"] = dict(vc)                     # a copy of the whole clock
-        log.append(msg)
+        clock += 1
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+        msg = {"id": str(uuid.uuid4()), "text": text, "from": NODE_ID, "lamport": clock,
+               "vc": dict(vc),
+               "seen": dict(seen)}
+        show(msg)
         seen_ids.add(msg["id"])
         for q in outbox.values():
             q.put(msg)
 
 
-def receive(msg):
+def show(msg):
+    log.append(msg)
+    seen[msg["from"]] = seen.get(msg["from"], 0) + 1
+
+
+def ready(msg):
+    return all(seen.get(node, 0) >= count for node, count in msg["seen"].items())
+
+
+def deliver_waiting():
     global clock
-    with lock:
-        if msg["id"] in seen_ids:                # duplicate: not an event
+    while True:
+        msg = next((m for m in waiting if ready(m)), None)
+        if msg is None:
             return
+        waiting.remove(msg)
         clock = max(clock, msg["lamport"]) + 1
-        for node, count in msg["vc"].items():    # maximum of every counter
+        for node, count in msg["vc"].items():
             vc[node] = max(vc.get(node, 0), count)
-        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1     # receiving: add 1 to my own counter
-        log.append(msg)
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+        show(msg)
+
+
+def receive(msg):
+    with lock:
+        if msg["id"] in seen_ids:
+            return
         seen_ids.add(msg["id"])
+        waiting.append(msg)
+        deliver_waiting()
 
 
 def sender(peer):
-    """Background thread: sends the messages for one peer and retries until the peer answers."""
     while True:
         msg = outbox[peer].get()
         while True:
@@ -76,19 +96,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/log":
             with lock:
                 return self.reply(200, {"messages": log})
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
-        if self.path == "/say":                             # from a client
+        if self.path == "/say":
             say(self.body()["text"])
             return self.reply(200, {"ok": True})
-        if self.path == "/msg":                             # from another node
+        if self.path == "/msg":
             receive(self.body())
             return self.reply(200, {"ok": True})
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
         pass
