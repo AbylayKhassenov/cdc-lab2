@@ -13,6 +13,7 @@ PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8
 
 lock = threading.Lock()                          # protects clock, log and seen_ids
 clock = 0                                        # Lamport clock
+vc = {}                                          # vector clock, e.g. {"node-a": 2}
 log = []                                         # messages in the order this node got them
 seen_ids = set()                                 # to ignore duplicates
 outbox = {peer: queue.Queue() for peer in PEERS} # messages still to be sent, one queue per peer
@@ -23,6 +24,8 @@ def say(text):
     with lock:
         clock += 1                               # sending is one event
         msg = {"id": str(uuid.uuid4()), "text": text, "from": NODE_ID, "lamport": clock}
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1     # sending: add 1 to my own counter
+        msg["vc"] = dict(vc)                     # a copy of the whole clock
         log.append(msg)
         seen_ids.add(msg["id"])
         for q in outbox.values():
@@ -35,6 +38,9 @@ def receive(msg):
         if msg["id"] in seen_ids:                # duplicate: not an event
             return
         clock = max(clock, msg["lamport"]) + 1
+        for node, count in msg["vc"].items():    # maximum of every counter
+            vc[node] = max(vc.get(node, 0), count)
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1     # receiving: add 1 to my own counter
         log.append(msg)
         seen_ids.add(msg["id"])
 
